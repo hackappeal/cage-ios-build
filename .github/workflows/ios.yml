@@ -1,0 +1,89 @@
+name: Cage 0.2.8 · iPhone Release (unsigned)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      CAGE_APP_ID: io.github.hackappeal.cage.mobile
+      SOURCE_REV: c0ebd2357e47f0f366264ad2ec37a598f41912e7
+    steps:
+      - name: Fetch upstream Cage v0.2.8
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Lee-xeo/Claude-Cage
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mobile/bindings/go.mod
+          cache: false
+      - name: Build phone UI, Go bindings and iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          test "$(cat VERSION)" = 0.2.8
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          node --version
+          go version
+          npm ci --prefix ui --no-fund --no-audit
+          bash mobile/build.sh ios
+      - name: Build Release for physical devices
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project mobile/ios/CageMobile.xcodeproj -target CageMobile \
+            -sdk iphoneos -configuration Release ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CAGE_APP_ID="$CAGE_APP_ID" \
+            SYMROOT="$PWD/mobile/.build/ios/products" OBJROOT="$PWD/mobile/.build/ios/obj" build
+      - name: Package and check unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/output"
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/Payload" "$out"
+          app="$stage/Payload/CageMobile.app"
+          ditto mobile/.build/ios/products/Release-iphoneos/CageMobile.app "$app"
+          # Stamp the release metadata on the copy only. Upstream still uses 0.1 / 1.
+          plist="$app/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "$(cat VERSION)" "$plist"
+          plutil -replace CFBundleVersion -string 208 "$plist"
+          plutil -lint "$plist"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" = "$CAGE_APP_ID"
+          test "$(plutil -extract DTPlatformName raw -o - "$plist")" = iphoneos
+          test "$(plutil -extract MinimumOSVersion raw -o - "$plist")" = 17.0
+          test -s "$app/mobile-ui/mobile.html"
+          test -s "$app/licenses/THIRD_PARTY_NOTICES.txt"
+          cp LICENSE "$app/licenses/Cage-LICENSE.txt"
+          test ! -e "$app/embedded.mobileprovision"
+          test ! -e "$app/_CodeSignature"
+          bin="$app/$(plutil -extract CFBundleExecutable raw -o - "$plist")"
+          test -x "$bin"
+          xcrun lipo -verify_arch arm64 "$bin"
+          xcrun vtool -show-build "$bin"
+          lower="Cage-0.2.8-iphoneos-arm64-unsigned.ipa"
+          cd "$stage"
+          /usr/bin/zip -qry "$out/$lower" Payload
+          cd "$out"
+          unzip -tq "$lower"
+          shasum -a 256 "$lower" | tee SHA256SUMS.txt
+      - name: Upload unsigned device package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Cage-0.2.8-iOS-unsigned
+          path: ${{ runner.temp }}/output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
