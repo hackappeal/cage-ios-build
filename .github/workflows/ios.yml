@@ -1,4 +1,4 @@
-name: Cage 0.2.8 · iPhone Release (unsigned)
+name: Cage 0.2.8 · iOS 16.3+ Release (unsigned)
 on:
   workflow_dispatch:
 
@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 15
     env:
       CAGE_APP_ID: io.github.hackappeal.cage.mobile
@@ -27,6 +27,60 @@ jobs:
         with:
           go-version-file: mobile/bindings/go.mod
           cache: false
+      - name: Adapt the native app, Go library and WebKit assets to iOS 16.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          python3 - <<'PY'
+          from pathlib import Path
+          from shutil import copy2
+          from tempfile import TemporaryDirectory
+
+          def edit(path, *changes):
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              for old, new, count in changes:
+                  if text.count(old) != count:
+                      raise ValueError(f"Unexpected source for {path}: {old}")
+                  text = text.replace(old, new)
+              backup = Path(".cage-original") / path
+              backup.parent.mkdir(parents=True, exist_ok=True)
+              if backup.exists():
+                  raise FileExistsError(backup)
+              copy2(p, backup)
+              with TemporaryDirectory(dir=p.parent) as tmp:
+                  staging = Path(tmp) / p.name
+                  copy2(p, staging)
+                  staging.write_bytes(text.encode("utf-8"))
+                  staging.replace(p)
+
+          edit("mobile/build.sh", ("-iosversion=17.0", "-iosversion=16.3", 1))
+          edit("mobile/ios/CageMobile.xcodeproj/project.pbxproj",
+               ("IPHONEOS_DEPLOYMENT_TARGET = 17.0;", "IPHONEOS_DEPLOYMENT_TARGET = 16.3;", 2))
+          edit("mobile/build-ui.mjs",
+               ("  build: {", '  build: {\n    target: "safari16.3",\n    cssTarget: "safari16.3",', 1))
+          # SwiftUI 16.3 uses single-value change callbacks and default scroll bounce.
+          helper = """private extension View {
+              @ViewBuilder func cageScrollBounce() -> some View {
+                  if #available(iOS 16.4, *) {
+                      self.scrollBounceBehavior(.basedOnSize)
+                  } else {
+                      self
+                  }
+              }
+          }
+
+          """
+          edit("mobile/ios/CageMobile/CageMobile.swift",
+               ("{ _, connected in", "{ connected in", 1),
+               ("{ _, phase in", "{ phase in", 1),
+               ("{model.verified = false}", "{ _ in model.verified = false}", 2),
+               (".topBarTrailing", ".navigationBarTrailing", 1),
+               (".scrollBounceBehavior(.basedOnSize)", ".cageScrollBounce()", 1),
+               ("@main\nstruct CageMobileApp", helper + "@main\nstruct CageMobileApp", 1))
+          PY
+          git diff --check
       - name: Build phone UI, Go bindings and iPhone app
         shell: bash
         run: |
@@ -63,7 +117,7 @@ jobs:
           plutil -lint "$plist"
           test "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" = "$CAGE_APP_ID"
           test "$(plutil -extract DTPlatformName raw -o - "$plist")" = iphoneos
-          test "$(plutil -extract MinimumOSVersion raw -o - "$plist")" = 17.0
+          test "$(plutil -extract MinimumOSVersion raw -o - "$plist")" = 16.3
           test -s "$app/mobile-ui/mobile.html"
           test -s "$app/licenses/THIRD_PARTY_NOTICES.txt"
           cp LICENSE "$app/licenses/Cage-LICENSE.txt"
@@ -72,8 +126,13 @@ jobs:
           bin="$app/$(plutil -extract CFBundleExecutable raw -o - "$plist")"
           test -x "$bin"
           test "$(xcrun lipo -archs "$bin")" = arm64
-          xcrun vtool -show-build "$bin"
-          ipa="Cage-0.2.8-iphoneos-arm64-unsigned.ipa"
+          xcrun vtool -show-build "$bin" | tee "$stage/device-build.txt"
+          grep -Eq 'minos[[:space:]]+16[.]3([.]0)?$' "$stage/device-build.txt"
+          # Show the target versions of the statically linked Go archive's objects.
+          framework="mobile/.build/ios/Cagemobile.xcframework"
+          find "$framework" -path '*/ios-arm64/Cagemobile.framework/Cagemobile' -exec xcrun otool -l {} \; \
+            | awk '$1=="minos" || $1=="version" {print $1, $2}' | sort -u
+          ipa="Cage-0.2.8-iOS16.3-arm64-unsigned.ipa"
           cd "$stage"
           /usr/bin/zip -qry "$out/$ipa" Payload
           cd "$out"
@@ -82,7 +141,7 @@ jobs:
       - name: Upload unsigned device package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Cage-0.2.8-iOS-unsigned
+          name: Cage-0.2.8-iOS16.3-unsigned
           path: ${{ runner.temp }}/output/
           if-no-files-found: error
           compression-level: 0
